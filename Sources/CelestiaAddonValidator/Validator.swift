@@ -14,11 +14,13 @@ public enum ValidatorError: Error {
     case emptyResult
     case fileManager
     case unzipping
+    case symbolicLink(path: String)
     case cloudKit(error: Error)
     case incorrectRecordFieldType
     case network
     case badDemoObject(supportedPaths: [String])
     case badType(type: String)
+    case invalidMainScriptName(name: String?)
     case changeTypeOfExisting
     case badRecordType(type: String)
     case nonPowerOfTwoTexture(path: String, width: Int, height: Int)
@@ -26,9 +28,11 @@ public enum ValidatorError: Error {
     case invalidTexture(path: String)
     case invalidText(fieldName: String)
     case invalidDate(text: String, fieldName: String)
+    case invalidURL(text: String, fieldName: String)
     case invalidInt(text: String, fieldName: String)
     case coverImageTooLarge(byteCount: Int, maxByteCount: Int)
     case invalidDownloadURL(url: String)
+    case directResourceURL(text: String, fieldName: String, replacement: String)
 }
 
 extension ValidatorError: LocalizedError {
@@ -46,6 +50,8 @@ extension ValidatorError: LocalizedError {
             return "File manager error"
         case .unzipping:
             return "Error unzipping item"
+        case let .symbolicLink(path):
+            return "ZIP contains a symbolic link, which is not supported on Windows: \(path)"
         case .richDescriptionRemovalConflict:
             return "Rich description should be empty when remove_rich_description is on"
         case .richDescriptionRemovalOnCreate:
@@ -59,7 +65,9 @@ extension ValidatorError: LocalizedError {
         case let .badDemoObject(supportedPaths):
             return "Bad demo object name, should be one of \(supportedPaths) or their ancestors"
         case let .badType(type):
-            return "Type should be either script or addon, got \(type)"
+            return "Type should be addon, script, or hook, got \(type)"
+        case let .invalidMainScriptName(name):
+            return "Hook mainScriptName must be a nonempty, normalized relative path to a file with matching case inside the add-on, got \(name ?? "none")"
         case .changeTypeOfExisting:
             return "Cannot change type of an existing item"
         case let .badRecordType(type):
@@ -74,12 +82,16 @@ extension ValidatorError: LocalizedError {
             return "Invalid text in \(fieldName)"
         case let .invalidDate(text, fieldName):
             return "Invalid date in \(fieldName): \(text)"
+        case let .invalidURL(text, fieldName):
+            return "Invalid HTTP or HTTPS URL in \(fieldName): \(text)"
         case let .invalidInt(text, fieldName):
             return "Invalid integer value in \(fieldName): \(text)"
         case let .coverImageTooLarge(byteCount, maxByteCount):
             return "Cover image is \(byteCount) bytes, exceeding the Steam Workshop preview image limit of \(maxByteCount) bytes"
         case let .invalidDownloadURL(url):
             return "Invalid download URL: \(url)"
+        case let .directResourceURL(text, fieldName, replacement):
+            return "Direct celestia.mobi resource links are not allowed in \(fieldName): \(text). Use \(replacement) in description content instead."
         }
     }
 }
@@ -90,6 +102,34 @@ public final class Validator {
     /// reject oversized cover images up front instead of letting the daily
     /// sync fail repeatedly.
     public static let maxCoverImageByteCount = 1024 * 1024
+
+    private static let webURLRegex = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9+.-])https?://[^\s"'<>]+"#,
+        options: .caseInsensitive
+    )
+
+    static func validateResourceLinks(in text: String, fieldName: String) throws {
+        for match in webURLRegex.matches(
+            in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)
+        ) {
+            let urlText = (text as NSString).substring(with: match.range)
+            guard let components = URLComponents(string: urlText),
+                  components.host?.lowercased() == "celestia.mobi" else { continue }
+            let path = components.path.split(separator: "/").map { $0.lowercased() }
+            guard path.count >= 2, path[0] == "resources" else { continue }
+            let replacement: String
+            switch path[1] {
+            case "item":
+                replacement = "celaddon://item?item=<ID>"
+            case "guide":
+                replacement = "celguide://guide?guide=<ID>"
+            default:
+                continue
+            }
+            throw ValidatorError.directResourceURL(
+                text: urlText, fieldName: fieldName, replacement: replacement)
+        }
+    }
 
     private let httpClient: any RequestClient
 
@@ -149,8 +189,10 @@ public final class Validator {
         } catch {
             throw ValidatorError.fileManager
         }
+        let zipURL = URL(fileURLWithPath: zipFilePath)
+        try Self.validateArchiveEntries(at: zipURL)
         do {
-            try fm.unzipItem(at: URL(fileURLWithPath: zipFilePath), to: URL(fileURLWithPath: temporaryDirectoryPath))
+            try fm.unzipItem(at: zipURL, to: URL(fileURLWithPath: temporaryDirectoryPath))
         } catch {
             throw ValidatorError.unzipping
         }
@@ -195,6 +237,8 @@ public final class Validator {
         let mainScriptName = try readString(directoryPath: path, filename: "main_script_name.txt")
         let title = try readString(directoryPath: path, filename: "title.txt")
         let description = try readString(directoryPath: path, filename: "description.txt")
+        let originalPublishTime = try readDate(directoryPath: path, filename: "original_publish_time.txt")
+        let originalURL = try parseOriginalURL(readString(directoryPath: path, filename: "original_url.txt"), fieldName: "original_url.txt")
         let rank = try readInt(directoryPath: path, filename: "rank.txt")
         let potentialAddonPath = (path as NSString).appendingPathComponent("addon.zip")
         let fm = FileManager.default
@@ -231,7 +275,9 @@ public final class Validator {
             if removeRichDescription {
                 throw ValidatorError.richDescriptionRemovalConflict
             }
-            let baseContent = try readString(directoryPath: richDescriptionDirectory, filename: "base.txt")!
+            guard let baseContent = try readString(directoryPath: richDescriptionDirectory, filename: "base.txt") else {
+                throw ValidatorError.missingFields(fieldName: "rich_description/base.txt")
+            }
             let noteType = try readString(directoryPath: richDescriptionDirectory, filename: "note_type.txt")
             let notes = try readStringList(directoryPath: richDescriptionDirectory, filename: "notes.txt")
             let richCoverImagePath = (richDescriptionDirectory as NSString).appendingPathComponent("cover_image.jpg")
@@ -284,10 +330,11 @@ public final class Validator {
             guard let addonURL else {
                 throw ValidatorError.missingFields(fieldName: "addon.zip")
             }
-            guard let type, ["addon", "script"].contains(type) else {
+            guard let type, ["addon", "script", "hook"].contains(type) else {
                 throw ValidatorError.badType(type: type ?? "none")
             }
-            let (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(location: .local(url: addonURL, targetId: nil))
+            let (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(
+                location: .local(url: addonURL, targetId: nil), type: type, mainScriptName: mainScriptName)
             if let demoObjectName, !relatedObjectPaths.contains(where: { demoObjectName == $0 || $0.hasPrefix("\(demoObjectName)/") }) {
                 throw ValidatorError.badDemoObject(supportedPaths: relatedObjectPaths)
             }
@@ -298,6 +345,8 @@ public final class Validator {
                     idRequirement: idRequirement,
                     authors: authors,
                     description: description,
+                    originalPublishTime: originalPublishTime,
+                    originalURL: originalURL,
                     demoObjectName: demoObjectName,
                     coverImage: coverImageURL,
                     addon: addonURL,
@@ -329,9 +378,11 @@ public final class Validator {
         let relatedObjectPaths: [String]
         let filteredObjectPaths: [String]?
         if let addonURL {
-            (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(location: .local(url: addonURL, targetId: idRequirement))
+            (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(
+                location: .local(url: addonURL, targetId: idRequirement), mainScriptName: mainScriptName)
         } else {
-            (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(location: .remote(id: idRequirement))
+            (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(
+                location: .remote(id: idRequirement), mainScriptName: mainScriptName)
         }
         if let demoObjectName, !relatedObjectPaths.contains(where: { demoObjectName == $0 || $0.hasPrefix("\(demoObjectName)/") }) {
             throw ValidatorError.badDemoObject(supportedPaths: relatedObjectPaths)
@@ -343,6 +394,8 @@ public final class Validator {
                 id: CKRecord.ID(recordName: idRequirement),
                 authors: authors,
                 description: description,
+                originalPublishTime: originalPublishTime,
+                originalURL: originalURL,
                 demoObjectName: demoObjectName,
                 coverImage: coverImageURL,
                 addon: addonURL,
@@ -383,18 +436,66 @@ public final class Validator {
         }
     }
 
-    private func validateAddonContents(location: AddonLocation) async throws -> (relatedObjectPaths: [String], filteredObjectPaths: [String]?) {
-        let db = CKContainer.default().publicCloudDatabase
+    private static func validateArchiveEntries(at url: URL) throws {
+        let archive: Archive
+        do {
+            archive = try Archive(url: url, accessMode: .read)
+        } catch {
+            throw ValidatorError.unzipping
+        }
+        for entry in archive where entry.type == .symlink {
+            throw ValidatorError.symbolicLink(path: entry.path)
+        }
+    }
+
+    static func validateHookScript(mainScriptName: String?, directory: URL) throws {
+        guard let mainScriptName,
+              !mainScriptName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !(mainScriptName as NSString).isAbsolutePath else {
+            throw ValidatorError.invalidMainScriptName(name: mainScriptName)
+        }
+        let components = mainScriptName.components(separatedBy: "/")
+        guard components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+            throw ValidatorError.invalidMainScriptName(name: mainScriptName)
+        }
+        let root = directory.resolvingSymlinksInPath().standardizedFileURL
+        let fm = FileManager.default
+        var script = root
+        for component in components {
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: script.path, isDirectory: &isDirectory), isDirectory.boolValue,
+                  try fm.contentsOfDirectory(atPath: script.path).contains(component) else {
+                throw ValidatorError.invalidMainScriptName(name: mainScriptName)
+            }
+            script = script.appendingPathComponent(component).resolvingSymlinksInPath().standardizedFileURL
+            guard script == root || script.path.hasPrefix(root.path + "/") else {
+                throw ValidatorError.invalidMainScriptName(name: mainScriptName)
+            }
+        }
+        guard script.path.hasPrefix(root.path + "/"),
+              fm.fileExists(atPath: script.path),
+              try script.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw ValidatorError.invalidMainScriptName(name: mainScriptName)
+        }
+    }
+
+    private func validateAddonContents(
+        location: AddonLocation, type: String? = nil, mainScriptName: String? = nil
+    ) async throws -> (relatedObjectPaths: [String], filteredObjectPaths: [String]?) {
         let addonURL: URL
+        var effectiveType = type
+        var effectiveMainScriptName = mainScriptName
 
         var existingRelatedObjectPaths: [String]?
         switch location {
         case let .local(url, targetId):
             if let targetId {
+                let db = CKContainer.default().publicCloudDatabase
                 let recordId = CKRecord.ID(recordName: targetId)
                 let recordResult: Result<CKRecord, Error>?
                 do {
-                    recordResult = try await db.records(for: [recordId], desiredKeys: ["relatedObjectPaths"])[recordId]
+                    recordResult = try await db.records(
+                        for: [recordId], desiredKeys: ["relatedObjectPaths", "type", "mainScriptName"])[recordId]
                 } catch {
                     throw ValidatorError.cloudKit(error: error)
                 }
@@ -404,6 +505,8 @@ public final class Validator {
                 switch recordResult {
                 case let .success(record):
                     existingRelatedObjectPaths = record["relatedObjectPaths"] as? [String] ?? []
+                    effectiveType = record["type"] as? String
+                    effectiveMainScriptName = mainScriptName ?? record["mainScriptName"] as? String
                 case let .failure(error):
                     throw ValidatorError.cloudKit(error: error)
                 }
@@ -418,10 +521,12 @@ public final class Validator {
                 addonURL = downloadedURL
             }
         case let .remote(id):
+            let db = CKContainer.default().publicCloudDatabase
             let recordId = CKRecord.ID(recordName: id)
             let recordResult: Result<CKRecord, Error>?
             do {
-                recordResult = try await db.records(for: [recordId], desiredKeys: ["item", "relatedObjectPaths"])[recordId]
+                recordResult = try await db.records(
+                    for: [recordId], desiredKeys: ["item", "relatedObjectPaths", "type", "mainScriptName"])[recordId]
             } catch {
                 throw ValidatorError.cloudKit(error: error)
             }
@@ -430,9 +535,12 @@ public final class Validator {
             }
             switch recordResult {
             case let .success(record):
-                if let relatedObjectPaths = record["relatedObjectPaths"] as? [String] {
+                effectiveType = record["type"] as? String
+                effectiveMainScriptName = mainScriptName ?? record["mainScriptName"] as? String
+                if effectiveType != "hook", let relatedObjectPaths = record["relatedObjectPaths"] as? [String] {
                     return (relatedObjectPaths, nil)
                 }
+                existingRelatedObjectPaths = record["relatedObjectPaths"] as? [String]
 
                 guard let addon = record["item"] as? CKAsset else {
                     throw ValidatorError.incorrectRecordFieldType
@@ -448,10 +556,23 @@ public final class Validator {
 
         let fm = FileManager.default
         let temporaryDirectoryPath = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString)
+        try Self.validateArchiveEntries(at: addonURL)
         do {
             try fm.unzipItem(at: addonURL, to: URL(fileURLWithPath: temporaryDirectoryPath))
         } catch {
             throw ValidatorError.unzipping
+        }
+        defer {
+            do {
+                try fm.removeItem(atPath: temporaryDirectoryPath)
+            } catch {
+                NSLog("Unable to remove temporary add-on directory %@: %@", temporaryDirectoryPath, String(describing: error))
+            }
+        }
+
+        if effectiveType == "hook" {
+            try Self.validateHookScript(
+                mainScriptName: effectiveMainScriptName, directory: URL(fileURLWithPath: temporaryDirectoryPath))
         }
 
         let targetExtensions: Set<String> = ["dsc", "stc", "ssc"]
@@ -545,6 +666,16 @@ public final class Validator {
             modifyingExistingAddon = false
         }
 
+        for key in record.allKeys().sorted() {
+            if let text = record[key] as? String {
+                try Self.validateResourceLinks(in: text, fieldName: key)
+            } else if let texts = record[key] as? [String] {
+                for text in texts {
+                    try Self.validateResourceLinks(in: text, fieldName: key)
+                }
+            }
+        }
+
         let removeRichDescription = record["remove_rich_description"] as? Bool ?? false
         let richDescription: RichDescription?
         if let baseContent = record["rich_description_base"] as? String {
@@ -587,6 +718,13 @@ public final class Validator {
         print("Parsing main contents...")
         let title = record["title"] as? String
         let description = record["description"] as? String
+        let originalPublishTime = record["original_publish_time"] as? Date
+        let originalURLText = record["original_url"] as? String
+        guard record["original_publish_time"] == nil || originalPublishTime != nil,
+              record["original_url"] == nil || originalURLText != nil else {
+            throw ValidatorError.incorrectRecordFieldType
+        }
+        let originalURL = try parseOriginalURL(originalURLText, fieldName: "original_url")
         let category = record["category"] as? CKRecord.Reference
         let authors = record["authors"] as? [String]
         let addonURL = (record["addon"] as? CKAsset)?.fileURL
@@ -626,10 +764,11 @@ public final class Validator {
             guard let addonURL else {
                 throw ValidatorError.missingFields(fieldName: "addon")
             }
-            guard let type, ["addon", "script"].contains(type) else {
+            guard let type, ["addon", "script", "hook"].contains(type) else {
                 throw ValidatorError.badType(type: type ?? "none")
             }
-            let (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(location: .local(url: addonURL, targetId: nil))
+            let (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(
+                location: .local(url: addonURL, targetId: nil), type: type, mainScriptName: mainScriptName)
             if let demoObjectName, !relatedObjectPaths.contains(where: { demoObjectName == $0 || $0.hasPrefix("\(demoObjectName)/") }) {
                 throw ValidatorError.badDemoObject(supportedPaths: relatedObjectPaths)
             }
@@ -640,6 +779,8 @@ public final class Validator {
                     idRequirement: idRequirement,
                     authors: authors,
                     description: description,
+                    originalPublishTime: originalPublishTime,
+                    originalURL: originalURL,
                     demoObjectName: demoObjectName,
                     coverImage: coverImageURL,
                     addon: addonURL,
@@ -663,9 +804,11 @@ public final class Validator {
         let relatedObjectPaths: [String]
         let filteredObjectPaths: [String]?
         if let addonURL {
-            (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(location: .local(url: addonURL, targetId: idRequirement))
+            (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(
+                location: .local(url: addonURL, targetId: idRequirement), mainScriptName: mainScriptName)
         } else {
-            (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(location: .remote(id: idRequirement))
+            (relatedObjectPaths, filteredObjectPaths) = try await validateAddonContents(
+                location: .remote(id: idRequirement), mainScriptName: mainScriptName)
         }
 
         if let demoObjectName, !relatedObjectPaths.contains(where: { demoObjectName == $0 || $0.hasPrefix("\(demoObjectName)/") }) {
@@ -680,6 +823,8 @@ public final class Validator {
                 id: CKRecord.ID(recordName: idRequirement),
                 authors: authors,
                 description: description,
+                originalPublishTime: originalPublishTime,
+                originalURL: originalURL,
                 demoObjectName: demoObjectName,
                 coverImage: coverImageURL,
                 addon: addonURL,
@@ -712,6 +857,7 @@ extension Validator {
         guard let string = String(data: contents, encoding: .utf8) else {
             throw ValidatorError.invalidText(fieldName: filename)
         }
+        try Self.validateResourceLinks(in: string, fieldName: filename)
         return string.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -727,12 +873,29 @@ extension Validator {
             return nil
         }
         let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateFormatter.calendar = Calendar(identifier: .gregorian)
         dateFormatter.dateFormat = "yyyy/MM/dd HH:mm:ss"
         dateFormatter.timeZone = TimeZone(identifier: "GMT")
-        guard let date = dateFormatter.date(from: string) else {
+        dateFormatter.isLenient = false
+        guard let date = dateFormatter.date(from: string),
+              dateFormatter.string(from: date) == string else {
             throw ValidatorError.invalidDate(text: string, fieldName: filename)
         }
         return date
+    }
+
+    private func parseOriginalURL(_ text: String?, fieldName: String) throws -> URL? {
+        guard let text else {
+            return nil
+        }
+        guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty else {
+            throw ValidatorError.invalidURL(text: text, fieldName: fieldName)
+        }
+        return url
     }
 
     private func readInt(directoryPath: String, filename: String) throws -> Int? {
