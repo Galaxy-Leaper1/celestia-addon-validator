@@ -14,9 +14,15 @@ public struct UpdateItem {
     let addon: URL?
     let richDescription: RichDescription?
     let mainScriptName: String?
+    let preservedPaths: [String]?
+    let removePreservedPaths: Bool
     let removeRichDescription: Bool
     let relatedObjectPaths: [String]?
     let dependencies: [CKRecord.Reference]?
     let removeDependencies: Bool
     let rank: Int?
+    let minVersion: Int64?
+    let maxVersion: Int64?
+    let removeMinVersion: Bool
+    let removeMaxVersion: Bool
 }

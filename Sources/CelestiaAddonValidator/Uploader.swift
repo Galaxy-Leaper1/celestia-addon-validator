@@ -1,4 +1,3 @@
-import AppKit
 import AsyncRequest
 import Foundation
 import OpenCloudKit
@@ -92,16 +91,7 @@ public final class Uploader {
         guard let localCoverImageURL = try await Downloader.download(item.coverImage, httpClient: httpClient) else {
             throw UploaderError.download
         }
-        guard let coverImage = NSImage(contentsOf: localCoverImageURL) else {
-            throw UploaderError.unsupportedImage
-        }
-        guard let resizedImage = coverImage.resized(to: NSSize(width: 600, height: 200)) else {
-            throw UploaderError.resizeImage
-        }
-        let localThumbnailURL = URL(fileURLWithPath: (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString))
-        guard resizedImage.save(to: localThumbnailURL) else {
-            throw UploaderError.saveResizedImage
-        }
+        let localThumbnailURL = try Image.createThumbnail(from: localCoverImageURL)
         print("Downloading addon")
         guard let localAddonURL = try await Downloader.download(item.addon, httpClient: httpClient) else {
             throw UploaderError.download
@@ -124,12 +114,14 @@ public final class Uploader {
         record["objectName"] = item.demoObjectName
         record["type"] = item.type
         record["mainScriptName"] = item.mainScriptName
+        Self.applyPreservedPaths(item.preservedPaths, to: record)
         record["relatedObjectPaths"] = item.relatedObjectPaths
         record["image"] = CKAsset(fileURL: localCoverImageURL)
         record["thumbnail"] = CKAsset(fileURL: localThumbnailURL)
         record["item"] = CKAsset(fileURL: localAddonURL)
         record["dependencies"] = item.dependencies?.isEmpty == false ? item.dependencies : nil
         record["rank"] = item.rank
+        Self.applyVersionBounds(minVersion: item.minVersion, maxVersion: item.maxVersion, to: record)
         if let richDescriptionID {
             record["localizedHTMLReferences"] = "{ \"en\": \"\(richDescriptionID.recordName)\" }"
         } else {
@@ -149,16 +141,7 @@ public final class Uploader {
             guard let localCoverImageURL = try await Downloader.download(coverImage, httpClient: httpClient) else {
                 throw UploaderError.download
             }
-            guard let coverImage = NSImage(contentsOf: localCoverImageURL) else {
-                throw UploaderError.unsupportedImage
-            }
-            guard let resizedImage = coverImage.resized(to: NSSize(width: 600, height: 200)) else {
-                throw UploaderError.resizeImage
-            }
-            let localThumbnailURL = URL(fileURLWithPath: (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString))
-            guard resizedImage.save(to: localThumbnailURL) else {
-                throw UploaderError.saveResizedImage
-            }
+            let localThumbnailURL = try Image.createThumbnail(from: localCoverImageURL)
             urls = (localCoverImageURL, localThumbnailURL)
         } else {
             urls = nil
@@ -214,12 +197,17 @@ public final class Uploader {
         if let mainScriptName = item.mainScriptName {
             record["mainScriptName"] = mainScriptName
         }
+        Self.applyPreservedPaths(item.preservedPaths, remove: item.removePreservedPaths, to: record)
         if let relatedObjectPaths = item.relatedObjectPaths {
             record["relatedObjectPaths"] = relatedObjectPaths
         }
         if let rank = item.rank {
             record["rank"] = rank
         }
+        Self.applyVersionBounds(
+            minVersion: item.minVersion, maxVersion: item.maxVersion,
+            removeMinVersion: item.removeMinVersion, removeMaxVersion: item.removeMaxVersion,
+            to: record)
 
         if item.removeDependencies {
             record["dependencies"] = nil
@@ -230,12 +218,36 @@ public final class Uploader {
         try await submitRecord(record, savePolicy: .changedKeys, to: database)
     }
 
+    static func applyPreservedPaths(_ paths: [String]?, remove: Bool = false, to record: CKRecord) {
+        if remove {
+            record["preservedPaths"] = nil
+        } else if let paths {
+            record["preservedPaths"] = paths
+        }
+    }
+
+    static func applyVersionBounds(
+        minVersion: Int64?, maxVersion: Int64?, removeMinVersion: Bool = false,
+        removeMaxVersion: Bool = false, to record: CKRecord
+    ) {
+        if removeMinVersion {
+            record["minVersion"] = nil
+        } else if let minVersion {
+            record["minVersion"] = minVersion
+        }
+        if removeMaxVersion {
+            record["maxVersion"] = nil
+        } else if let maxVersion {
+            record["maxVersion"] = maxVersion
+        }
+    }
+
     private func uploadRichDescription(_ richDescription: RichDescription, to database: CKDatabase) async throws -> CKRecord.ID {
         print("Downloading rich description assets")
         guard let localCoverImageURL = try await Downloader.download(richDescription.coverImage.imageURL, httpClient: httpClient) else {
             throw UploaderError.download
         }
-        if NSImage(contentsOf: localCoverImageURL) == nil {
+        if Image.dimensions(of: localCoverImageURL) == nil {
             throw UploaderError.unsupportedImage
         }
         var imageAssets = [CKAsset(fileURL: localCoverImageURL)]
@@ -244,7 +256,7 @@ public final class Uploader {
                 guard let localOtherImageURL = try await Downloader.download(otherImage.imageURL, httpClient: httpClient) else {
                     throw UploaderError.download
                 }
-                if NSImage(contentsOf: localOtherImageURL) == nil {
+                if Image.dimensions(of: localOtherImageURL) == nil {
                     throw UploaderError.unsupportedImage
                 }
                 imageAssets.append(CKAsset(fileURL: localOtherImageURL))

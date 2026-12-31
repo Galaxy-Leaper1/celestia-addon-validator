@@ -15,7 +15,10 @@ public struct CreateItem {
     let richDescription: RichDescription?
     let type: String
     let mainScriptName: String?
+    let preservedPaths: [String]?
     let relatedObjectPaths: [String]?
     let dependencies: [CKRecord.Reference]?
     let rank: Int?
+    let minVersion: Int64?
+    let maxVersion: Int64?
 }

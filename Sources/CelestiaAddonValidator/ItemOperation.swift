@@ -16,6 +16,18 @@ public extension ItemOperation {
             if let rank = item.rank {
                 texts.append("Rank: \(rank)")
             }
+            if let minVersion = item.minVersion {
+                texts.append("Min Version: \(minVersion)")
+            }
+            if let maxVersion = item.maxVersion {
+                texts.append("Max Version: \(maxVersion)")
+            }
+            if item.removeMinVersion {
+                texts.append("Removes minimum version requirement")
+            }
+            if item.removeMaxVersion {
+                texts.append("Removes maximum version requirement")
+            }
             if let title = item.title {
                 texts.append("Title: \(title)")
             }
@@ -39,6 +51,11 @@ public extension ItemOperation {
             }
             if let mainScriptName = item.mainScriptName {
                 texts.append("Main Script Name: \(mainScriptName)")
+            }
+            if item.removePreservedPaths {
+                texts.append("Removes preserved paths")
+            } else if let preservedPaths = item.preservedPaths {
+                texts.append("Preserved Paths: \(preservedPaths)")
             }
             if let relatedObjectPaths = item.relatedObjectPaths {
                 texts.append("Related Object Paths: \(relatedObjectPaths)")
@@ -68,6 +85,12 @@ public extension ItemOperation {
             if let rank = item.rank {
                 texts.append("Rank: \(rank)")
             }
+            if let minVersion = item.minVersion {
+                texts.append("Min Version: \(minVersion)")
+            }
+            if let maxVersion = item.maxVersion {
+                texts.append("Max Version: \(maxVersion)")
+            }
             texts.append("Title: \(item.title)")
             texts.append("Descrpition: \(item.description)")
             texts.append("Category: \(item.category.recordID.recordName)")
@@ -83,6 +106,9 @@ public extension ItemOperation {
             }
             if let mainScriptName = item.mainScriptName {
                 texts.append("Main Script Name: \(mainScriptName)")
+            }
+            if let preservedPaths = item.preservedPaths {
+                texts.append("Preserved Paths: \(preservedPaths)")
             }
             if let relatedObjectPaths = item.relatedObjectPaths {
                 texts.append("Related Object Paths: \(relatedObjectPaths)")
